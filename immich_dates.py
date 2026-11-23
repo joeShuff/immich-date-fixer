@@ -9,12 +9,14 @@ date from the filename, with a review UI so you approve each change.
 Everything is configured in the web page: server URL, API key, timezone.
 Settings and progress are stored in local SQLite files under DATA_DIR.
 Each browser gets its own private profile (settings, API key, progress), keyed
-by a random id in a cookie. The API keys are stored in plain text in DATA_DIR,
+by a random id in a cookie. A profile can be shared with another device using a
+short-lived, single-use share code. The API keys are stored in plain text in DATA_DIR,
 so keep that folder private. Anyone holding the cookie can use that profile.
 """
 import argparse
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -236,6 +238,60 @@ def remember_user(resp):
         resp.set_cookie("uid", g.uid, max_age=10 * 365 * 24 * 3600, httponly=True,
                         samesite="Lax", secure=request.is_secure)
     return resp
+
+
+# ----------------------------------------------------------------- share codes
+# A code lets a second device adopt this browser's session (its cookie id). Codes
+# live in one shared file, are single use and expire after SHARE_TTL seconds.
+SHARE_TTL = 600
+SHARE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I/L lookalikes
+share_fails = {}  # client address -> times of recent wrong codes
+
+
+def shares_db():
+    con = sqlite3.connect(os.path.join(DATA_DIR, "_shares.db"), timeout=10)
+    con.execute("CREATE TABLE IF NOT EXISTS codes "
+                "(code TEXT PRIMARY KEY, uid TEXT NOT NULL, expires_at REAL NOT NULL)")
+    con.execute("DELETE FROM codes WHERE expires_at < ?", (time.time(),))
+    con.commit()
+    return con
+
+
+@app.post("/api/share")
+def create_share():
+    db().close()  # make sure this session exists on disk
+    code = "".join(secrets.choice(SHARE_ALPHABET) for _ in range(8))
+    con = shares_db()
+    con.execute("DELETE FROM codes WHERE uid=?", (g.uid,))  # one live code per session
+    con.execute("INSERT INTO codes VALUES (?, ?, ?)", (code, g.uid, time.time() + SHARE_TTL))
+    con.commit()
+    con.close()
+    return jsonify(code=f"{code[:4]}-{code[4:]}", expires_in=SHARE_TTL)
+
+
+@app.post("/api/share/join")
+def join_share():
+    who, now = request.remote_addr or "?", time.time()
+    fails = [t for t in share_fails.get(who, []) if now - t < 600]
+    if len(fails) >= 10:
+        return jsonify(error="Too many wrong codes. Try again in a few minutes."), 429
+    raw = str((request.get_json(silent=True) or {}).get("code", ""))
+    code = re.sub(r"[^A-Z0-9]", "", raw.upper())
+    con = shares_db()
+    con.isolation_level = None  # explicit transaction so a code can only be used once
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT uid FROM codes WHERE code=?", (code,)).fetchone()
+        if row:
+            con.execute("DELETE FROM codes WHERE code=?", (code,))
+        con.execute("COMMIT")
+    finally:
+        con.close()
+    if not row or not os.path.exists(os.path.join(DATA_DIR, f"{row[0]}.db")):
+        share_fails[who] = fails + [now]
+        return jsonify(error="That code isn't valid, has expired, or was already used."), 400
+    g.uid, g.new_uid = row[0], True  # after_request stores this id in the cookie
+    return jsonify(ok=True)
 
 
 @app.get("/healthz")
@@ -467,6 +523,10 @@ PAGE = r"""<!doctype html>
   .actions button { flex: 1; padding: 12px 18px; }
   .msg { padding: 36px 16px; text-align: center; }
   .err { color: var(--warn); margin: 10px 0 0; min-height: 1.2em; font-size: .9rem; }
+  .codebox { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin: 0; padding: 12px;
+             border: 1px dashed var(--go); }
+  .codebox b { font: 700 1.6rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; letter-spacing: .15em; color: var(--go); }
+  .codebox span { color: var(--muted); font-size: .85rem; }
   .keys { color: var(--muted); font-size: .8rem; margin-top: 10px; text-align: center; }
   @media (hover: none) { .keys { display: none; } }
   @media (max-width: 600px) {
@@ -489,6 +549,24 @@ PAGE = r"""<!doctype html>
   }
 </style></head>
 <body><main>
+  <details class="panel" id="share">
+    <summary>Use this session on another device</summary>
+    <div class="form">
+      <p class="hint">Create a code on the device that is already set up, then enter it on the other device.
+        Both then work on the same session, with the same settings and progress. Each code works once
+        and expires after 10 minutes. Anyone who uses it gets full access to this session, including
+        the saved API key.</p>
+      <div class="row"><button id="mkcode">Create share code</button></div>
+      <p class="codebox" id="codebox" aria-live="polite" hidden><b id="code"></b><span id="expiry"></span></p>
+      <label>Have a code from another device?
+        <input type="text" id="joincode" placeholder="ABCD-EFGH" autocomplete="off" autocapitalize="characters" spellcheck="false">
+      </label>
+      <div class="row"><button id="join" class="go">Join that session</button></div>
+      <p class="hint">Joining switches this browser to the other session. Whatever this browser had set up before is left behind.</p>
+      <p class="err" id="sharemsg" role="alert"></p>
+    </div>
+  </details>
+
   <details class="panel" id="settings">
     <summary>Immich connection</summary>
     <div class="form">
@@ -509,7 +587,7 @@ PAGE = r"""<!doctype html>
         <button id="start" class="go">Start processing dates</button>
       </div>
       <ul class="steps" id="steps" aria-live="polite"></ul>
-      <p class="hint">These settings and your progress are private to this browser, kept by a cookie. Clearing cookies starts a fresh profile.</p>
+      <p class="hint">These settings and your progress are private to this browser, kept by a cookie, unless you share the session with another device above. Clearing cookies starts a fresh profile.</p>
       <p class="hint" id="progress" aria-live="polite"></p>
     </div>
   </details>
@@ -557,7 +635,7 @@ async function loadSettings() {
   $("url").value = s.url; $("tz").value = s.tz; $("mismatch").checked = s.include_mismatch;
   hasKey = s.has_key;
   $("key").placeholder = s.has_key ? "Saved (" + s.key_hint + "). Leave blank to keep it." : "";
-  if (!s.url || !s.has_key) $("settings").open = true;
+  if (!s.url || !s.has_key) { $("settings").open = true; $("share").open = true; }
 }
 
 function showSteps(steps) {
@@ -654,6 +732,31 @@ function skip() {
   sessionStorage.setItem("skipped", JSON.stringify([...skipped]));
   loadNext();
 }
+
+let codeTimer = null;
+$("mkcode").onclick = async () => {
+  $("sharemsg").textContent = "";
+  try {
+    const d = await (await post("/api/share")).json();
+    $("code").textContent = d.code; $("codebox").hidden = false;
+    let left = d.expires_in; clearInterval(codeTimer);
+    const tick = () => {
+      if (left <= 0) { clearInterval(codeTimer); $("codebox").hidden = true; return; }
+      $("expiry").textContent = `Single use. Expires in ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+      left--;
+    };
+    tick(); codeTimer = setInterval(tick, 1000);
+  } catch (e) { $("sharemsg").textContent = "Could not create a code: " + e; }
+};
+$("join").onclick = async () => {
+  $("sharemsg").textContent = "";
+  try {
+    const r = await post("/api/share/join", { code: $("joincode").value });
+    if (!r.ok) { $("sharemsg").textContent = (await r.json()).error; return; }
+    sessionStorage.removeItem("skipped");
+    location.reload();
+  } catch (e) { $("sharemsg").textContent = "Could not join: " + e; }
+};
 
 $("ok").onclick = approve; $("skip").onclick = skip;
 addEventListener("keydown", e => {
