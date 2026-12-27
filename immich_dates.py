@@ -70,6 +70,22 @@ def parse_filename(name):
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def filename_pattern(name):
+    """Describe how a filename is read, e.g. 'IMG-YYYYMMDD-WA#'. Other digits become #."""
+    m = FILENAME_RE.search(name)
+    if not m:
+        return None
+    out = name[m.start():m.end()]
+    # right to left, so earlier positions stay valid
+    for group, token in (("se", "ss"), ("mi2", "mm"), ("mi", "mm"), ("h", "hh"),
+                         ("d", "DD"), ("mo", "MM"), ("y", "YYYY")):
+        if m[group] is not None:
+            a, b = (i - m.start() for i in m.span(group))
+            out = out[:a] + token + out[b:]
+    tail = name[m.end():].rsplit(".", 1)[0]
+    return re.sub(r"\d+", "#", name[:m.start()]) + out + re.sub(r"\d+", "#", tail)
+
+
 # --------------------------------------------------------------------- storage
 def db(uid=None):
     uid = uid or g.uid
@@ -380,6 +396,8 @@ def start_scan():
         scan_state = scans.setdefault(g.uid, new_state())
         if scan_state["running"]:
             return jsonify(error="A scan is already running."), 409
+        if batches.get(g.uid, {}).get("running"):
+            return jsonify(error="Wait for the pattern approval to finish first."), 409
         if not validate_tz(d.get("tz", "")):
             return jsonify(error=f"Unknown timezone “{d.get('tz')}”."), 400
         con = db()
@@ -422,8 +440,34 @@ def next_item():
     ).fetchall()
     for r in rows:
         if r["id"] not in skipped:
-            return jsonify(dict(r))
+            return jsonify(dict(r, pattern=filename_pattern(r["filename"]),
+                                matching=len(matching_ids(db(), r, skipped))))
     return jsonify(None)
+
+
+def matching_ids(con, row, skipped):
+    """Pending items read the same way as row. The reason must match too, so approving
+    photos with no date never overwrites ones that already have a metadata date."""
+    pattern = filename_pattern(row["filename"])
+    return [r["id"] for r in con.execute(
+                "SELECT id, filename FROM assets WHERE status='pending' AND reason=? ORDER BY proposed, id",
+                (row["reason"],))
+            if r["id"] not in skipped and filename_pattern(r["filename"]) == pattern]
+
+
+def apply_date(con, cfg, asset_id, chosen):
+    """Write the date to Immich and mark the item approved. Returns an error message or None."""
+    local = datetime.strptime(chosen, "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo(cfg["tz"]))
+    try:
+        r = api(cfg, "PUT", f"/assets/{asset_id}", json={"dateTimeOriginal": local.isoformat()})
+    except requests.RequestException as e:
+        return f"Could not reach Immich: {e.__class__.__name__}"
+    if not r.ok:
+        return f"Immich returned {r.status_code}: {r.text[:200]}"
+    con.execute("UPDATE assets SET status='approved', approved_at=?, proposed=? WHERE id=?",
+                (datetime.now().isoformat(timespec="seconds"), chosen, asset_id))
+    con.commit()
+    return None
 
 
 @app.post("/api/approve/<asset_id>")
@@ -435,20 +479,67 @@ def approve(asset_id):
     cfg = load_cfg()
     chosen = (request.get_json(silent=True) or {}).get("date") or row["proposed"]
     try:
-        naive = datetime.strptime(chosen, "%Y-%m-%d %H:%M:%S")
+        datetime.strptime(chosen, "%Y-%m-%d %H:%M:%S")
     except ValueError:
         return jsonify(error="That date isn't valid. Use year, month, day and time."), 400
-    local = naive.replace(tzinfo=ZoneInfo(cfg["tz"]))
-    try:
-        r = api(cfg, "PUT", f"/assets/{asset_id}", json={"dateTimeOriginal": local.isoformat()})
-    except requests.RequestException as e:
-        return jsonify(error=f"Could not reach Immich: {e.__class__.__name__}"), 502
-    if not r.ok:
-        return jsonify(error=f"Immich returned {r.status_code}: {r.text[:200]}"), 502
-    con.execute("UPDATE assets SET status='approved', approved_at=?, proposed=? WHERE id=?",
-                (datetime.now().isoformat(timespec="seconds"), chosen, asset_id))
-    con.commit()
+    error = apply_date(con, cfg, asset_id, chosen)
+    if error:
+        return jsonify(error=error), 502
     return jsonify(ok=True)
+
+
+batches = {}  # uid -> progress of that user's pattern approval
+MAX_FAILS_IN_A_ROW = 5  # Immich is down or the key was revoked: stop, don't try thousands
+
+
+def run_batch(cfg, uid, ids, state):
+    fails = 0
+    con = None
+    try:
+        con = db(uid)
+        for asset_id in ids:
+            # re-read: it may have been approved by hand on another device meanwhile
+            row = con.execute("SELECT proposed FROM assets WHERE id=? AND status='pending'",
+                              (asset_id,)).fetchone()
+            if not row:
+                state["total"] -= 1
+                continue
+            error = apply_date(con, cfg, asset_id, row["proposed"])
+            if error:
+                fails += 1
+                state.update(failed=state["failed"] + 1, error=error)
+                if fails >= MAX_FAILS_IN_A_ROW:
+                    break
+            else:
+                fails = 0
+                state["done"] += 1
+    except Exception as e:  # shown in the UI
+        state["error"] = str(e)
+    finally:
+        state["running"] = False
+        if con:
+            con.close()
+
+
+@app.post("/api/approve-matching/<asset_id>")
+def approve_matching(asset_id):
+    con = db()
+    row = con.execute("SELECT * FROM assets WHERE id=?", (asset_id,)).fetchone()
+    if not row or not filename_pattern(row["filename"]):
+        abort(404)
+    skipped = set((request.get_json(silent=True) or {}).get("skipped") or [])
+    with scan_lock:
+        if batches.get(g.uid, {}).get("running") or scans.get(g.uid, {}).get("running"):
+            return jsonify(error="A scan or pattern approval is already running."), 409
+        ids = matching_ids(con, row, skipped)
+        state = batches[g.uid] = {"running": True, "total": len(ids), "done": 0, "failed": 0, "error": None}
+    threading.Thread(target=run_batch, args=(load_cfg(), g.uid, ids, state), daemon=True).start()
+    return jsonify(ok=True)
+
+
+@app.get("/api/approve-matching/status")
+def batch_status():
+    return jsonify(batches.get(g.uid) or {"running": False})
 
 
 @app.get("/thumb/<asset_id>")
@@ -521,6 +612,10 @@ PAGE = r"""<!doctype html>
   .actions { display: flex; gap: 10px; margin-top: 16px; }
   button { touch-action: manipulation; }
   .actions button { flex: 1; padding: 12px 18px; }
+  .pattern { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .pattern p { margin: 0 0 10px; font-size: .85rem; color: var(--muted); overflow-wrap: anywhere; }
+  .pattern b { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .pattern button { width: 100%; }
   .msg { padding: 36px 16px; text-align: center; }
   .err { color: var(--warn); margin: 10px 0 0; min-height: 1.2em; font-size: .9rem; }
   .codebox { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 14px; margin: 0; padding: 12px;
@@ -601,6 +696,8 @@ PAGE = r"""<!doctype html>
   <div class="bar"><i id="bar"></i></div>
   <p class="note" id="note"></p>
 
+  <p class="note" id="batch" role="status"></p>
+
   <div class="card" id="card" hidden>
     <div class="photo"><img id="img" alt="Preview of the photo under review"></div>
     <div class="info">
@@ -609,6 +706,10 @@ PAGE = r"""<!doctype html>
       <div class="dates">
         <div><h3>Date Immich shows now</h3><p id="old"></p></div>
         <div class="new"><h3><label for="new">Date to apply (from the filename, editable)</label></h3><input type="datetime-local" id="new" step="1"></div>
+      </div>
+      <div class="pattern" id="matching" hidden>
+        <p>Filename pattern: <b id="pattern"></b></p>
+        <button id="all"></button>
       </div>
       <p class="err" id="err" role="alert"></p>
       <div class="actions">
@@ -710,11 +811,53 @@ async function loadNext() {
   $("reason").textContent = item.reason;
   $("old").textContent = item.perceived || "unknown";
   $("new").value = item.proposed.replace(" ", "T");
+  $("matching").hidden = item.matching < 2;
+  $("pattern").textContent = item.pattern;
+  $("all").textContent = `Approve all ${item.matching} with this pattern`;
+}
+
+function setBusy(b) { busy = b; $("ok").disabled = $("skip").disabled = $("all").disabled = b; }
+
+async function approveAll() {
+  if (!current || busy) return;
+  let v = $("new").value;
+  if (v.length === 16) v += ":00";
+  if (v !== current.proposed.replace(" ", "T")) {
+    $("err").textContent = "You changed this date, so the pattern isn't being read correctly. Approve this photo on its own.";
+    return;
+  }
+  const overwrite = current.reason.startsWith("Metadata") ? "\n\nThis replaces the metadata dates these photos already have." : "";
+  if (!confirm(`Apply the date from the filename to all ${current.matching} photos matching ${current.pattern}?` + overwrite)) return;
+  setBusy(true);
+  $("err").textContent = "";
+  try {
+    const r = await post("/api/approve-matching/" + current.id, { skipped: [...skipped] });
+    if (!r.ok) { $("err").textContent = (await r.json()).error || "Approval failed."; return; }
+    await pollBatch();
+  } catch (e) { $("err").textContent = "Could not reach the app: " + e; }
+  finally { setBusy(false); }
+}
+
+async function pollBatch() {
+  setBusy(true);
+  try {
+    while (true) {
+      const s = await (await fetch("/api/approve-matching/status")).json();
+      if (!s.running) {
+        $("batch").textContent = `Approved ${s.done || 0} of ${s.total || 0} photos with that pattern.`
+          + (s.error ? ` ${s.failed} failed and the rest are still to review. Last error: ${s.error}` : "");
+        break;
+      }
+      $("batch").textContent = `Approving… ${s.done} of ${s.total}. This carries on if you close the page.`;
+      await new Promise(r => setTimeout(r, 1000));
+    }
+    await loadNext();
+  } finally { setBusy(false); }
 }
 
 async function approve() {
   if (!current || busy) return;
-  busy = true; $("ok").disabled = $("skip").disabled = true;
+  setBusy(true);
   try {
     let v = $("new").value;
     if (!v) { $("err").textContent = "Enter a date and time first."; return; }
@@ -723,7 +866,7 @@ async function approve() {
     if (!r.ok) { $("err").textContent = (await r.json()).error || "Approval failed."; return; }
     await loadNext();
   } catch (e) { $("err").textContent = "Could not reach the app: " + e; }
-  finally { busy = false; $("ok").disabled = $("skip").disabled = false; }
+  finally { setBusy(false); }
 }
 
 function skip() {
@@ -758,10 +901,11 @@ $("join").onclick = async () => {
   } catch (e) { $("sharemsg").textContent = "Could not join: " + e; }
 };
 
-$("ok").onclick = approve; $("skip").onclick = skip;
+$("ok").onclick = approve; $("skip").onclick = skip; $("all").onclick = approveAll;
 addEventListener("keydown", e => {
   if (document.activeElement.id === "new" && e.key === "Enter") { approve(); return; }
   if (/INPUT|TEXTAREA/.test(document.activeElement.tagName)) return;
+  if (document.activeElement.id === "all" && e.key === "Enter") return;  // let the button handle it
   if (e.key === "a" || e.key === "Enter") approve();
   if (e.key === "s") skip();
 });
@@ -769,7 +913,9 @@ addEventListener("keydown", e => {
 (async () => {
   await loadSettings();
   const st = await (await fetch("/api/scan/status")).json();
-  if (st.running) pollScan(); else loadNext();
+  if (st.running) { pollScan(); return; }
+  await loadNext();
+  if ((await (await fetch("/api/approve-matching/status")).json()).running) pollBatch();
 })();
 </script></body></html>
 """
